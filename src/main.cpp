@@ -1,15 +1,57 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <TinyGPSPlus.h>
 #include <ArduinoJson.h>
+#include <sys/time.h>
+#include <time.h>
 #include "config.h"
+
+// Sertifikat root untuk HTTPS dibuat oleh scripts/make-root-ca.sh
+#if __has_include("root_ca.h")
+#include "root_ca.h"
+#define HAS_ROOT_CA 1
+#else
+#define HAS_ROOT_CA 0
+#endif
+
+#ifndef SEND_INTERVAL_MS
+#define SEND_INTERVAL_MS 5000
+#endif
+#ifndef IDLE_INTERVAL_MS
+#define IDLE_INTERVAL_MS 60000
+#endif
+#ifndef MOVING_SPEED_KMH
+#define MOVING_SPEED_KMH 3
+#endif
+#ifndef MIN_MOVE_METERS
+#define MIN_MOVE_METERS 30
+#endif
+
+// Jabat tangan TLS memakan beberapa detik, jauh lebih lama dari HTTP biasa
+const uint32_t HTTP_TIMEOUT_MS = 10000;
+// Jam sistem diselaraskan dari GPS agar masa berlaku sertifikat bisa diperiksa
+const unsigned long CLOCK_RESYNC_MS = 6UL * 60 * 60 * 1000;
 
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
+WiFiClientSecure secureClient;
 
 unsigned long lastSend = 0;
 unsigned long lastWifiAttempt = 0;
+unsigned long lastClockSync = 0;
+bool clockSynced = false;
+
+// Posisi terakhir yang berhasil dikirim, untuk menilai apakah kendaraan berpindah
+bool hasLastSent = false;
+double lastSentLat = 0;
+double lastSentLng = 0;
+bool wasMoving = false;
+
+bool useTls() {
+  return strncmp(API_URL, "https://", 8) == 0;
+}
 
 void connectWifi() {
   Serial.printf("Menghubungkan ke WiFi %s\n", WIFI_SSID);
@@ -25,7 +67,36 @@ bool hasFreshFix() {
          gps.time.isValid() && gps.time.age() < 2000;
 }
 
-void sendLocation() {
+// Waktu GPS (UTC) menjadi jam sistem. Tanpa ini ESP32 mengira tahun 1970 dan
+// semua sertifikat TLS ditolak sebagai belum berlaku.
+void syncClockFromGps() {
+  struct tm t = {};
+  t.tm_year = gps.date.year() - 1900;
+  t.tm_mon = gps.date.month() - 1;
+  t.tm_mday = gps.date.day();
+  t.tm_hour = gps.time.hour();
+  t.tm_min = gps.time.minute();
+  t.tm_sec = gps.time.second();
+
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  struct timeval tv = {mktime(&t), 0};
+  settimeofday(&tv, nullptr);
+
+  clockSynced = true;
+  lastClockSync = millis();
+  Serial.println("Jam sistem diselaraskan dari GPS");
+}
+
+bool isMoving() {
+  if (gps.speed.isValid() && gps.speed.kmph() >= MOVING_SPEED_KMH) return true;
+  if (!hasLastSent) return false;
+  // Bergerak pelan tetap terhitung bila sudah berpindah cukup jauh
+  return TinyGPSPlus::distanceBetween(gps.location.lat(), gps.location.lng(),
+                                      lastSentLat, lastSentLng) >= MIN_MOVE_METERS;
+}
+
+bool sendLocation(bool moving) {
   // Waktu dari GPS sudah dalam UTC (format ISO 8601)
   char timestamp[25];
   snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02dZ",
@@ -35,27 +106,40 @@ void sendLocation() {
   JsonDocument doc;
   doc["latitude"] = gps.location.lat();
   doc["longitude"] = gps.location.lng();
-  if (gps.speed.isValid()) doc["speed_kmh"] = gps.speed.kmph();
+  // Saat diam, GPS tetap melaporkan kecepatan kecil karena derau.
+  // Dikirim 0 supaya server tidak menganggap kendaraan sedang bergerak.
+  if (gps.speed.isValid()) doc["speed_kmh"] = moving ? gps.speed.kmph() : 0.0;
   // Arah tidak akurat saat diam, jadi hanya dikirim saat bergerak
-  if (gps.course.isValid() && gps.speed.kmph() > 3) doc["heading"] = gps.course.deg();
+  if (moving && gps.course.isValid() && gps.speed.kmph() > MOVING_SPEED_KMH) {
+    doc["heading"] = gps.course.deg();
+  }
   doc["recorded_at"] = timestamp;
 
   String body;
   serializeJson(doc, body);
 
   HTTPClient http;
-  http.setConnectTimeout(3000);
-  http.setTimeout(3000);
-  if (!http.begin(API_URL)) {
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(true);  // satu koneksi TLS dipakai berulang selama server mengizinkan
+
+  bool began;
+  if (useTls()) {
+    began = http.begin(secureClient, API_URL);
+  } else {
+    began = http.begin(API_URL);
+  }
+  if (!began) {
     Serial.println("URL API tidak valid");
-    return;
+    return false;
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Serial", DEVICE_SERIAL);
   http.addHeader("X-Device-Key", DEVICE_KEY);
 
   int code = http.POST(body);
-  if (code == 201) {
+  bool ok = code == 201;
+  if (ok) {
     Serial.println("Terkirim: " + body);
   } else if (code > 0) {
     Serial.printf("Ditolak server, HTTP %d\n", code);
@@ -63,12 +147,22 @@ void sendLocation() {
     Serial.printf("Gagal terhubung: %s\n", http.errorToString(code).c_str());
   }
   http.end();
+  return ok;
 }
 
 void setup() {
   Serial.begin(115200);
   gpsSerial.setRxBufferSize(1024);   // cadangan selama proses HTTP berjalan
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+
+  if (useTls()) {
+#if HAS_ROOT_CA
+    secureClient.setCACert(ROOT_CA);
+#else
+    Serial.println("API_URL memakai HTTPS tetapi include/root_ca.h belum ada.");
+    Serial.println("Jalankan scripts/make-root-ca.sh lalu flash ulang.");
+#endif
+  }
   connectWifi();
 }
 
@@ -77,7 +171,18 @@ void loop() {
     gps.encode(gpsSerial.read());
   }
 
-  if (millis() - lastSend < SEND_INTERVAL_MS) return;
+  // Kendaraan bergerak dikirim sering; saat diam cukup sesekali sebagai tanda hidup
+  const unsigned long elapsed = millis() - lastSend;
+  const unsigned long interval =
+      (hasLastSent && !wasMoving) ? IDLE_INTERVAL_MS : SEND_INTERVAL_MS;
+  bool due = elapsed >= interval;
+
+  // Mulai bergerak atau berhenti langsung dikirim, tanpa menunggu jeda diam
+  if (!due && hasLastSent && elapsed >= SEND_INTERVAL_MS && hasFreshFix() &&
+      isMoving() != wasMoving) {
+    due = true;
+  }
+  if (!due) return;
   lastSend = millis();
 
   if (gps.charsProcessed() < 10) {
@@ -92,6 +197,15 @@ void loop() {
       connectWifi();
     }
   } else {
-    sendLocation();
+    if (useTls() && (!clockSynced || millis() - lastClockSync > CLOCK_RESYNC_MS)) {
+      syncClockFromGps();
+    }
+    bool moving = isMoving();
+    if (sendLocation(moving)) {
+      hasLastSent = true;
+      lastSentLat = gps.location.lat();
+      lastSentLng = gps.location.lng();
+      wasMoving = moving;
+    }
   }
 }

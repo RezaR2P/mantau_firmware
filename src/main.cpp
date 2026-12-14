@@ -7,6 +7,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include "config.h"
+#include "display.h"
 
 // Sertifikat root untuk HTTPS dibuat oleh scripts/make-root-ca.sh
 #if __has_include("root_ca.h")
@@ -28,11 +29,16 @@
 #ifndef MIN_MOVE_METERS
 #define MIN_MOVE_METERS 30
 #endif
+#ifndef LOCAL_UTC_OFFSET_H
+#define LOCAL_UTC_OFFSET_H 7   // jam di layar: WIB
+#endif
 
 // Jabat tangan TLS memakan beberapa detik, jauh lebih lama dari HTTP biasa
 const uint32_t HTTP_TIMEOUT_MS = 10000;
 // Jam sistem diselaraskan dari GPS agar masa berlaku sertifikat bisa diperiksa
 const unsigned long CLOCK_RESYNC_MS = 6UL * 60 * 60 * 1000;
+// Layar disegar ulang tiap setengah detik (satu gambar penuh makan sekitar 25 ms)
+const unsigned long DISPLAY_INTERVAL_MS = 500;
 
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
@@ -48,6 +54,15 @@ bool hasLastSent = false;
 double lastSentLat = 0;
 double lastSentLng = 0;
 bool wasMoving = false;
+
+// Keadaan yang hanya dipakai untuk ditampilkan di layar
+unsigned long lastDisplay = 0;
+unsigned long lastFixAt = 0;      // terakhir kali posisi GPS masih baru
+unsigned long lastOkAt = 0;
+bool everSent = false;
+bool sendingNow = false;
+int lastCode = 0;                 // 0 belum mencoba, 201 sukses, >0 HTTP lain, <0 gagal koneksi
+uint32_t sentCount = 0;
 
 bool useTls() {
   return strncmp(API_URL, "https://", 8) == 0;
@@ -96,6 +111,55 @@ bool isMoving() {
                                       lastSentLat, lastSentLng) >= MIN_MOVE_METERS;
 }
 
+// Sambung ulang WiFi bila terputus, tidak bergantung pada ada tidaknya sinyal GPS
+void maintainWifi() {
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiAttempt > 15000) {
+    WiFi.disconnect();
+    connectWifi();
+  }
+}
+
+void refreshDisplay(bool force) {
+  if (!force && millis() - lastDisplay < DISPLAY_INTERVAL_MS) return;
+  lastDisplay = millis();
+
+  const bool fix = hasFreshFix();
+  if (fix) lastFixAt = millis();
+
+  StatusSnapshot s = {};
+  s.serial = DEVICE_SERIAL;
+
+  switch (WiFi.status()) {
+    case WL_CONNECTED:       s.wifi = WifiState::Connected; break;
+    case WL_NO_SSID_AVAIL:   s.wifi = WifiState::NoSsid; break;
+    case WL_CONNECT_FAILED:  s.wifi = WifiState::BadPassword; break;
+    default:                 s.wifi = WifiState::Searching; break;
+  }
+  s.wifiRssi = (s.wifi == WifiState::Connected) ? WiFi.RSSI() : 0;
+
+  s.gpsHasData = gps.charsProcessed() >= 10;
+  s.gpsFix = fix;
+  s.satellites = gps.satellites.isValid() ? (uint8_t)gps.satellites.value() : 0;
+  s.gpsWaitSec = (millis() - lastFixAt) / 1000;
+
+  s.sending = sendingNow;
+  s.lastCode = lastCode;
+  s.everSent = everSent;
+  s.secSinceOk = everSent ? (millis() - lastOkAt) / 1000 : 0;
+  s.sentCount = sentCount;
+
+  s.moving = fix && isMoving();
+  s.speedKmh = gps.speed.isValid() ? (int)(gps.speed.kmph() + 0.5) : 0;
+
+  if (gps.time.isValid() && gps.time.age() < 5000) {
+    s.hasClock = true;
+    s.hour = (gps.time.hour() + LOCAL_UTC_OFFSET_H) % 24;
+    s.minute = gps.time.minute();
+  }
+
+  displayShow(s, (millis() / 500) % 2 == 0);
+}
+
 bool sendLocation(bool moving) {
   // Waktu dari GPS sudah dalam UTC (format ISO 8601)
   char timestamp[25];
@@ -137,9 +201,17 @@ bool sendLocation(bool moving) {
   http.addHeader("X-Device-Serial", DEVICE_SERIAL);
   http.addHeader("X-Device-Key", DEVICE_KEY);
 
+  // Jabat tangan TLS bisa memakan beberapa detik; tampilkan dulu "Mengirim..."
+  sendingNow = true;
+  refreshDisplay(true);
   int code = http.POST(body);
+  sendingNow = false;
+  lastCode = code;
   bool ok = code == 201;
   if (ok) {
+    everSent = true;
+    lastOkAt = millis();
+    sentCount++;
     Serial.println("Terkirim: " + body);
   } else if (code > 0) {
     Serial.printf("Ditolak server, HTTP %d\n", code);
@@ -152,6 +224,8 @@ bool sendLocation(bool moving) {
 
 void setup() {
   Serial.begin(115200);
+  displayBegin();
+  displaySplash("MANTAU", DEVICE_SERIAL);
   gpsSerial.setRxBufferSize(1024);   // cadangan selama proses HTTP berjalan
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
@@ -164,12 +238,16 @@ void setup() {
 #endif
   }
   connectWifi();
+  delay(1200);  // beri waktu membaca layar pembuka
+  refreshDisplay(true);
 }
 
 void loop() {
   while (gpsSerial.available()) {
     gps.encode(gpsSerial.read());
   }
+  maintainWifi();
+  refreshDisplay(false);
 
   // Kendaraan bergerak dikirim sering; saat diam cukup sesekali sebagai tanda hidup
   const unsigned long elapsed = millis() - lastSend;
@@ -192,10 +270,6 @@ void loop() {
                   (unsigned)gps.satellites.value());
   } else if (WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi belum terhubung");
-    if (millis() - lastWifiAttempt > 15000) {
-      WiFi.disconnect();
-      connectWifi();
-    }
   } else {
     if (useTls() && (!clockSynced || millis() - lastClockSync > CLOCK_RESYNC_MS)) {
       syncClockFromGps();

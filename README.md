@@ -13,7 +13,7 @@ ESP32 + modul GPS (NEO) yang mengirim posisi ke backend Mantau.
    Skrip mengambil rantai dari server, mencari root di penyimpanan kepercayaan komputer Anda,
    memastikan rantainya valid, lalu menulis `include/root_ca.h`. Bandingkan sidik jari SHA-256
    yang dicetak dengan yang diumumkan penerbit. Berkas ini publik dan boleh di-commit.
-3. Flash dengan PlatformIO (`pio run -t upload`).
+3. Rakit layar OLED (lihat bagian di bawah), lalu flash dengan PlatformIO (`pio run -t upload`).
 
 ## Perilaku
 
@@ -27,3 +27,39 @@ ESP32 + modul GPS (NEO) yang mengirim posisi ke backend Mantau.
 
 Pesan `Gagal terhubung` pada monitor serial yang muncul terus berarti sertifikat tidak lagi
 cocok (Cloudflare bisa berganti penerbit). Jalankan ulang `scripts/make-root-ca.sh`, lalu flash ulang.
+
+## Layar OLED
+
+Modul OLED 0,96" 128x64 dengan 4 pin (I2C) menampilkan status perangkat, jadi Anda bisa
+melihat keadaannya walau hanya dicolok ke power bank.
+
+Sambungan (ESP32 DevKit):
+
+| Pin layar | ESP32 |
+|-----------|-------|
+| GND | GND |
+| VCC | 3V3 |
+| SCL | GPIO22 |
+| SDA | GPIO21 |
+
+Urutan pin berbeda antarmerek. Baca tulisan kecil di sisi depan papan (di dekat pin), jangan
+menebak dari foto atau dari modul lain. VCC dan GND yang tertukar bisa merusak layar.
+Pin GPS (16 dan 17) tidak berubah.
+
+Isi layar:
+
+```
+MNT-003        14:05    serial dan jam (WIB, dari GPS)
+WiFi: OK -63dBm         Mencari... / Hotspot tdk ada / Sandi salah
+GPS : Fix, 8 sat        Cari 3sat 45s / Tak ada data
+Kirim: OK 12s lalu      Menunggu / Mengirim... / DITOLAK 401 / Gagal koneksi
+Mode: Bergerak 32km/j   atau Diam
+Terkirim: 128           jumlah kiriman sukses, titik berkedip = program hidup
+```
+
+- `DITOLAK 401`: serial atau kunci perangkat salah.
+- `Gagal koneksi`: server tidak terjangkau atau TLS gagal (lihat bagian HTTPS di atas).
+- Layar kosong: periksa kabel, lalu coba alamat lain. Modul dengan resistor di punggung
+  biasanya beralamat 0x3C, yang dipakai kode ini.
+- Gambar bergeser atau berderau di tepi: tambahkan `#define OLED_SH1106` di `config.h`.
+- Tanpa layar: `#define OLED_ENABLED 0`.

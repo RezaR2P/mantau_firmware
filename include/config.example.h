@@ -21,3 +21,8 @@
 #define IDLE_INTERVAL_MS  60000   // jeda kirim saat diam (server menganggap offline setelah 10 menit)
 #define MOVING_SPEED_KMH  3       // di atas ini dianggap bergerak
 #define MIN_MOVE_METERS   30      // berpindah sejauh ini dianggap bergerak walau pelan
+
+// Layar OLED 128x64 I2C (SDA = GPIO21, SCL = GPIO22). Bawaan: aktif, driver SSD1306.
+// #define OLED_ENABLED 0     // aktifkan baris ini bila perangkat tanpa layar
+// #define OLED_SH1106        // aktifkan bila gambar bergeser atau berderau di tepi
+// #define LOCAL_UTC_OFFSET_H 7   // zona waktu jam di layar (7 = WIB)

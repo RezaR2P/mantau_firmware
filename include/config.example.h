@@ -16,6 +16,13 @@
 #define GPS_TX_PIN    17
 #define GPS_BAUD      9600
 
+// OLED status SSD1306 0,96" I2C (opsional, tidak terdeteksi pun firmware jalan).
+// Nilai ini bawaan; config.h lama tanpa baris OLED tetap bisa dipakai.
+#define ENABLE_OLED   1           // 0 bila layar tidak dipasang
+#define OLED_SDA_PIN  21
+#define OLED_SCL_PIN  22
+#define OLED_I2C_ADDR 0x3C
+
 // Opsional (nilai di bawah adalah bawaan bila baris ini dihapus)
 #define SEND_INTERVAL_MS  5000    // jeda kirim saat kendaraan bergerak
 #define IDLE_INTERVAL_MS  60000   // jeda kirim saat diam (server menganggap offline setelah 10 menit)

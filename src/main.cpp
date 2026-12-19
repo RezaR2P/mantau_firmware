@@ -1,9 +1,11 @@
 #include <Arduino.h>
 #include <TinyGPSPlus.h>
+#include <WiFi.h>
 #include <sys/time.h>
 #include <time.h>
 #include "config.h"
 #include "offline_queue.h"
+#include "oled_status.h"
 #include "transport.h"
 #include "transport_wifi.h"
 // Nanti saat modul SIM800 ada: ganti WifiTransport menjadi GsmTransport
@@ -33,6 +35,42 @@ TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
 WifiTransport transport;
 OfflineQueue queue;
+OledDisplay oled;
+bool hasFreshFix();  // didefinisikan di bawah
+
+// Hasil kirim terakhir untuk layar status OLED
+const char* lastSendResult = "-";
+char lastSendTime[9] = "";
+
+void noteSendResult(const char* result) {
+  lastSendResult = result;
+  if (gps.time.isValid()) {
+    snprintf(lastSendTime, sizeof(lastSendTime), "%02d:%02d:%02d",
+             gps.time.hour(), gps.time.minute(), gps.time.second());
+  }
+}
+
+// Perbarui OLED dari keadaan sekarang. Dipanggil tiap loop; modul OLED
+// sendiri yang membatasi frekuensi gambar dan melewati isi yang sama.
+void updateOled() {
+  OledStatus s;
+  s.serial = DEVICE_SERIAL;
+  s.wifiConnected = WiFi.status() == WL_CONNECTED;
+  s.wifiSsid = WIFI_SSID;
+  if (s.wifiConnected) {
+    strncpy(s.wifiIp, WiFi.localIP().toString().c_str(), sizeof(s.wifiIp) - 1);
+  }
+  s.gpsFix = hasFreshFix();
+  s.satellites = (unsigned)gps.satellites.value();
+  if (s.gpsFix && gps.speed.isValid()) {
+    s.hasSpeed = true;
+    s.speedKmh = gps.speed.kmph();
+  }
+  s.lastSend = lastSendResult;
+  strncpy(s.lastSendTime, lastSendTime, sizeof(s.lastSendTime) - 1);
+  s.queueSize = queue.size();
+  oled.update(s);
+}
 
 unsigned long lastSend = 0;
 unsigned long lastClockSync = 0;
@@ -124,6 +162,7 @@ void setup() {
   gpsSerial.setRxBufferSize(1024);   // cadangan selama proses HTTP berjalan
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
+  oled.begin();  // opsional: tidak terdeteksi pun firmware tetap jalan
   queue.begin();
   transport.begin();
 }
@@ -132,6 +171,7 @@ void loop() {
   while (gpsSerial.available()) {
     gps.encode(gpsSerial.read());
   }
+  updateOled();
 
   // Kendaraan bergerak dikirim sering; saat diam cukup sesekali sebagai tanda hidup
   const unsigned long elapsed = millis() - lastSend;
@@ -173,6 +213,7 @@ void loop() {
     // Offline: titik disimpan, bukan dibuang
     if (queue.push(point)) {
       markRecorded();
+      noteSendResult("Antri");
       Serial.printf("Offline, titik masuk antrian (%u)\n", (unsigned)queue.size());
     } else {
       Serial.println("Offline dan antrian tidak tersedia, titik hilang");
@@ -191,8 +232,10 @@ void loop() {
 
   if (transport.send(point)) {
     markRecorded();
+    noteSendResult("OK");
   } else if (queue.push(point)) {
     markRecorded();
+    noteSendResult("Gagal");
     Serial.printf("Gagal kirim, titik masuk antrian (%u)\n", (unsigned)queue.size());
   }
 }

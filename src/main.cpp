@@ -1,20 +1,14 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <TinyGPSPlus.h>
-#include <ArduinoJson.h>
 #include <sys/time.h>
 #include <time.h>
 #include "config.h"
-
-// Sertifikat root untuk HTTPS dibuat oleh scripts/make-root-ca.sh
-#if __has_include("root_ca.h")
-#include "root_ca.h"
-#define HAS_ROOT_CA 1
-#else
-#define HAS_ROOT_CA 0
-#endif
+#include "offline_queue.h"
+#include "transport.h"
+#include "transport_wifi.h"
+// Nanti saat modul SIM800 ada: ganti WifiTransport menjadi GsmTransport
+// (atau gabungan keduanya) tanpa mengubah logika di bawah.
+// #include "transport_gsm.h"
 
 #ifndef SEND_INTERVAL_MS
 #define SEND_INTERVAL_MS 5000
@@ -28,18 +22,19 @@
 #ifndef MIN_MOVE_METERS
 #define MIN_MOVE_METERS 30
 #endif
+#ifndef QUEUE_FLUSH_BATCH
+#define QUEUE_FLUSH_BATCH 20
+#endif
 
-// Jabat tangan TLS memakan beberapa detik, jauh lebih lama dari HTTP biasa
-const uint32_t HTTP_TIMEOUT_MS = 10000;
 // Jam sistem diselaraskan dari GPS agar masa berlaku sertifikat bisa diperiksa
 const unsigned long CLOCK_RESYNC_MS = 6UL * 60 * 60 * 1000;
 
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
-WiFiClientSecure secureClient;
+WifiTransport transport;
+OfflineQueue queue;
 
 unsigned long lastSend = 0;
-unsigned long lastWifiAttempt = 0;
 unsigned long lastClockSync = 0;
 bool clockSynced = false;
 
@@ -51,13 +46,6 @@ bool wasMoving = false;
 
 bool useTls() {
   return strncmp(API_URL, "https://", 8) == 0;
-}
-
-void connectWifi() {
-  Serial.printf("Menghubungkan ke WiFi %s\n", WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWifiAttempt = millis();
 }
 
 // Data dikirim hanya jika posisi dan waktu GPS masih baru
@@ -96,58 +84,39 @@ bool isMoving() {
                                       lastSentLat, lastSentLng) >= MIN_MOVE_METERS;
 }
 
-bool sendLocation(bool moving) {
-  // Waktu dari GPS sudah dalam UTC (format ISO 8601)
-  char timestamp[25];
-  snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-           gps.date.year(), gps.date.month(), gps.date.day(),
-           gps.time.hour(), gps.time.minute(), gps.time.second());
-
-  JsonDocument doc;
-  doc["latitude"] = gps.location.lat();
-  doc["longitude"] = gps.location.lng();
+LocationPoint currentPoint(bool moving) {
+  LocationPoint point;
+  point.latitude = gps.location.lat();
+  point.longitude = gps.location.lng();
   // Saat diam, GPS tetap melaporkan kecepatan kecil karena derau.
   // Dikirim 0 supaya server tidak menganggap kendaraan sedang bergerak.
-  if (gps.speed.isValid()) doc["speed_kmh"] = moving ? gps.speed.kmph() : 0.0;
+  if (gps.speed.isValid()) {
+    point.hasSpeed = true;
+    point.speedKmh = moving ? gps.speed.kmph() : 0.0;
+  }
   // Arah tidak akurat saat diam, jadi hanya dikirim saat bergerak
   if (moving && gps.course.isValid() && gps.speed.kmph() > MOVING_SPEED_KMH) {
-    doc["heading"] = gps.course.deg();
+    point.hasHeading = true;
+    point.heading = gps.course.deg();
   }
-  doc["recorded_at"] = timestamp;
+  // Waktu dari GPS sudah dalam UTC (format ISO 8601)
+  snprintf(point.recordedAt, sizeof(point.recordedAt), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+           gps.date.year(), gps.date.month(), gps.date.day(),
+           gps.time.hour(), gps.time.minute(), gps.time.second());
+  return point;
+}
 
-  String body;
-  serializeJson(doc, body);
-
-  HTTPClient http;
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setReuse(true);  // satu koneksi TLS dipakai berulang selama server mengizinkan
-
-  bool began;
-  if (useTls()) {
-    began = http.begin(secureClient, API_URL);
-  } else {
-    began = http.begin(API_URL);
+// Kirim sebagian antrian offline, berurutan dari yang tertua. Satu batch per
+// siklus kirim supaya loop tidak tertahan lama; sisanya menyusul siklus berikut.
+void flushQueue() {
+  if (queue.size() == 0) return;
+  LocationPoint batch[QUEUE_FLUSH_BATCH];
+  size_t n = queue.peek(batch, QUEUE_FLUSH_BATCH);
+  if (n == 0) return;
+  if (transport.sendBatch(batch, n)) {
+    queue.drop(n);
+    Serial.printf("Antrian terkirim %u titik, sisa %u\n", (unsigned)n, (unsigned)queue.size());
   }
-  if (!began) {
-    Serial.println("URL API tidak valid");
-    return false;
-  }
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Serial", DEVICE_SERIAL);
-  http.addHeader("X-Device-Key", DEVICE_KEY);
-
-  int code = http.POST(body);
-  bool ok = code == 201;
-  if (ok) {
-    Serial.println("Terkirim: " + body);
-  } else if (code > 0) {
-    Serial.printf("Ditolak server, HTTP %d\n", code);
-  } else {
-    Serial.printf("Gagal terhubung: %s\n", http.errorToString(code).c_str());
-  }
-  http.end();
-  return ok;
 }
 
 void setup() {
@@ -155,15 +124,8 @@ void setup() {
   gpsSerial.setRxBufferSize(1024);   // cadangan selama proses HTTP berjalan
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
-  if (useTls()) {
-#if HAS_ROOT_CA
-    secureClient.setCACert(ROOT_CA);
-#else
-    Serial.println("API_URL memakai HTTPS tetapi include/root_ca.h belum ada.");
-    Serial.println("Jalankan scripts/make-root-ca.sh lalu flash ulang.");
-#endif
-  }
-  connectWifi();
+  queue.begin();
+  transport.begin();
 }
 
 void loop() {
@@ -187,25 +149,50 @@ void loop() {
 
   if (gps.charsProcessed() < 10) {
     Serial.println("Tidak ada data dari GPS. Periksa kabel dan baud rate.");
-  } else if (!hasFreshFix()) {
+    return;
+  }
+  if (!hasFreshFix()) {
     Serial.printf("Menunggu sinyal satelit... (satelit: %u)\n",
                   (unsigned)gps.satellites.value());
-  } else if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi belum terhubung");
-    if (millis() - lastWifiAttempt > 15000) {
-      WiFi.disconnect();
-      connectWifi();
+    return;
+  }
+
+  bool moving = isMoving();
+  LocationPoint point = currentPoint(moving);
+
+  // Posisi terakhir yang tercatat (terkirim atau masuk antrian) menentukan
+  // jeda adaptif berikutnya, termasuk selama offline
+  auto markRecorded = [&]() {
+    hasLastSent = true;
+    lastSentLat = point.latitude;
+    lastSentLng = point.longitude;
+    wasMoving = moving;
+  };
+
+  if (!transport.ready()) {
+    // Offline: titik disimpan, bukan dibuang
+    if (queue.push(point)) {
+      markRecorded();
+      Serial.printf("Offline, titik masuk antrian (%u)\n", (unsigned)queue.size());
+    } else {
+      Serial.println("Offline dan antrian tidak tersedia, titik hilang");
     }
-  } else {
-    if (useTls() && (!clockSynced || millis() - lastClockSync > CLOCK_RESYNC_MS)) {
-      syncClockFromGps();
-    }
-    bool moving = isMoving();
-    if (sendLocation(moving)) {
-      hasLastSent = true;
-      lastSentLat = gps.location.lat();
-      lastSentLng = gps.location.lng();
-      wasMoving = moving;
-    }
+    return;
+  }
+
+  if (useTls() && (!clockSynced || millis() - lastClockSync > CLOCK_RESYNC_MS)) {
+    syncClockFromGps();
+  }
+
+  // Antrian lama dikirim dulu supaya urutan rute di server tetap runtut,
+  // baru titik sekarang. Server menolak duplikat recorded_at, jadi kiriman
+  // ulang setelah putus di tengah jalan aman.
+  flushQueue();
+
+  if (transport.send(point)) {
+    markRecorded();
+  } else if (queue.push(point)) {
+    markRecorded();
+    Serial.printf("Gagal kirim, titik masuk antrian (%u)\n", (unsigned)queue.size());
   }
 }

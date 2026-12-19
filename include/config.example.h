@@ -21,3 +21,6 @@
 #define IDLE_INTERVAL_MS  60000   // jeda kirim saat diam (server menganggap offline setelah 10 menit)
 #define MOVING_SPEED_KMH  3       // di atas ini dianggap bergerak
 #define MIN_MOVE_METERS   30      // berpindah sejauh ini dianggap bergerak walau pelan
+#define QUEUE_MAX_POINTS  500     // maks titik di antrian offline (LittleFS), tertua dibuang bila penuh
+#define QUEUE_FLUSH_BATCH 20      // titik antrian yang dikirim per siklus saat koneksi kembali
+// #define API_BATCH_URL "https://api.ezaa.me/v1/ingest/locations"  // bawaan: API_URL + "s"
